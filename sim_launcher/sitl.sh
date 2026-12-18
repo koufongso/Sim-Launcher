@@ -64,6 +64,13 @@ export PX4_SIM_MODEL="gz_$MODEL"
 export PX4_GZ_WORLD="$WORLD"
 [ "$GUI" = 1 ] || export HEADLESS=1
 
+# Laptops in NVIDIA on-demand (PRIME) mode render on the integrated GPU unless a program asks for the NVIDIA
+# one. Gazebo on the integrated GPU competes with the CPU for power and memory bandwidth and slows the
+# simulation, which shows up in PX4 as IMU timeouts ("Accel #0 fail: TIMEOUT!")
+if command -v nvidia-smi >/dev/null 2>&1; then
+    export __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia
+fi
+
 echo "=== $(stamp) starting PX4 ($MODEL in $WORLD)"
 # -d: no interactive shell; use QGC's MAVLink console or bin/px4-<command>
 exec ../bin/px4 -d

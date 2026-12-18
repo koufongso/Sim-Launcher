@@ -18,6 +18,7 @@ Architecture:
 
 from __future__ import annotations
 
+import collections
 import importlib
 import time
 import math
@@ -76,6 +77,16 @@ def missing_dependencies() -> list:
     if not GZ_TRANSPORT_AVAILABLE:
         missing.append(f"Gazebo's Python bindings ({GZ_IMPORT_ERROR}): {GZ_INSTALL_HINT}")
     return missing
+
+
+def pressure_to_altitude(pressure_pa: float) -> float:
+    """Altitude (m) of a pressure in the standard atmosphere, as PX4 computes it."""
+    return 44330.0 * (1.0 - (pressure_pa / 101325.0) ** 0.190295)
+
+
+def altitude_to_pressure(altitude_m: float) -> float:
+    """Pressure (Pa) at an altitude in the standard atmosphere."""
+    return 101325.0 * (1.0 - altitude_m / 44330.0) ** (1.0 / 0.190295)
 
 
 class HILSensorFields(IntFlag):
@@ -222,10 +233,19 @@ class HITLBridge:
         self.config = config or HITLConfig()
         self._running = False
         self._connected = False
+        # Set when the link to the Pixhawk is gone (unplugged, rebooted); the
+        # bridge then stops and main() exits, for hitl.sh to wait and restart
+        self.link_lost = threading.Event()
 
         # Sensor state
         self._sensor_state = SensorState()
         self._gps_state = GPSState()
+
+        # Baro: latest altitudes from Gazebo's pressure, the world's elevation
+        # added to them (see _on_barometer), when a baro message last came
+        self._baro_altitudes = collections.deque(maxlen=50)
+        self._baro_elevation: Optional[float] = None
+        self._baro_rx_time = 0.0
         self._state_lock = threading.Lock()
 
         # MAVLink connection
@@ -332,7 +352,7 @@ class HITLBridge:
             ("Magnetometer", Magnetometer, f"{sensors}/magnetometer_sensor/magnetometer", self._on_magnetometer,
              lambda: self._sensor_state.mag_timestamp),
             ("Barometer", FluidPressure, f"{sensors}/air_pressure_sensor/air_pressure", self._on_barometer,
-             lambda: self._sensor_state.baro_timestamp),
+             lambda: self._baro_rx_time),
             ("GPS", NavSat, f"{sensors}/navsat_sensor/navsat", self._on_gps,
              lambda: self._gps_state.timestamp),
             ("Airspeed", AirSpeed, f"/world/{world}/model/{model}/link/airspeed_link/sensor/air_speed/air_speed",
@@ -405,10 +425,25 @@ class HITLBridge:
             self._sensor_state.fields_updated |= HILSensorFields.MAG
 
     def _on_barometer(self, msg: FluidPressure):
-        """Handle barometer message from Gazebo."""
+        """Handle barometer message from Gazebo.
+
+        Gazebo's air pressure sensor measures from altitude 0, its GPS from the
+        world's elevation (e.g. 25 m in byron). Left like that, PX4's baro
+        auto-calibration (SENS_BAR_AUTOCAL) shifts the baro to GPS once after
+        boot, and the height estimate can jump by the elevation and stay off.
+        So the pressure sent is the one at the baro altitude plus the
+        elevation, which is taken from the first GPS fix; until then no baro
+        data is sent.
+        """
+        altitude = pressure_to_altitude(msg.pressure)
         with self._state_lock:
+            self._baro_rx_time = time.time()
+            self._baro_altitudes.append(altitude)
+            if self._baro_elevation is None:
+                return
+
             # Convert Pa to mbar (1 Pa = 0.01 mbar)
-            self._sensor_state.abs_pressure = msg.pressure * 0.01
+            self._sensor_state.abs_pressure = altitude_to_pressure(altitude + self._baro_elevation) * 0.01
 
             # Estimate temperature if available (default 20C)
             # Gazebo FluidPressure doesn't include temperature
@@ -423,6 +458,12 @@ class HITLBridge:
             self._gps_state.lat = int(msg.latitude_deg * 1e7)
             self._gps_state.lon = int(msg.longitude_deg * 1e7)
             self._gps_state.alt = int(msg.altitude * 1000)  # m to mm
+
+            # Elevation for the baro (see _on_barometer), from the first fix
+            if self._baro_elevation is None and len(self._baro_altitudes) >= 10:
+                baro_altitude = sum(self._baro_altitudes) / len(self._baro_altitudes)
+                self._baro_elevation = msg.altitude - baro_altitude
+                self._log(f"Barometer set to the GPS altitude: +{self._baro_elevation:.1f} m")
 
             # Velocity from NavSat (if available)
             if hasattr(msg, 'velocity_east') and hasattr(msg, 'velocity_north'):
@@ -517,7 +558,10 @@ class HITLBridge:
 
         # Close MAVLink connection
         if self._mav:
-            self._mav.close()
+            try:
+                self._mav.close()
+            except OSError:
+                pass  # the device is gone already
             self._mav = None
 
         self._connected = False
@@ -587,8 +631,7 @@ class HITLBridge:
                 self._stats['hil_sensor_sent'] += 1
 
             except Exception as e:
-                self._log(f"ERROR sending HIL_SENSOR: {e}")
-                self._stats['errors'] += 1
+                self._on_link_error("sending HIL_SENSOR", e)
 
             time.sleep(interval)
 
@@ -635,8 +678,7 @@ class HITLBridge:
                 self._stats['hil_gps_sent'] += 1
 
             except Exception as e:
-                self._log(f"ERROR sending HIL_GPS: {e}")
-                self._stats['errors'] += 1
+                self._on_link_error("sending HIL_GPS", e)
 
             time.sleep(interval)
 
@@ -659,8 +701,27 @@ class HITLBridge:
 
             except Exception as e:
                 if self._running:  # Don't log if we're stopping
-                    self._log(f"ERROR in receive loop: {e}")
-                    self._stats['errors'] += 1
+                    self._on_link_error("in receive loop", e)
+                    # Not a tight loop of the same error if it keeps coming
+                    time.sleep(0.1)
+
+    def _on_link_error(self, what: str, error: Exception):
+        """Count and log an error on the MAVLink link; stop if the link is gone.
+
+        An unplugged USB device stays open but every read and write fails with
+        an OSError (pyserial's SerialException is one), e.g. "device reports
+        readiness to read but returned no data". Retrying that only floods the
+        log; the device comes back as a new tty, which hitl.sh reopens.
+        """
+        self._stats['errors'] += 1
+        if isinstance(error, OSError):
+            if not self.link_lost.is_set():
+                self.link_lost.set()
+                self._running = False
+                self._log(f"ERROR {what}: {error}")
+                self._log("Pixhawk link lost, stopping")
+            return
+        self._log(f"ERROR {what}: {error}")
 
     def _handle_actuator_controls(self, msg):
         """Handle HIL_ACTUATOR_CONTROLS from Pixhawk."""
@@ -740,8 +801,7 @@ class HITLBridge:
                 )
                 self._stats['heartbeats_sent'] += 1
             except Exception as e:
-                self._log(f"ERROR sending heartbeat: {e}")
-                self._stats['errors'] += 1
+                self._on_link_error("sending heartbeat", e)
 
             time.sleep(self.config.heartbeat_interval)
 
@@ -923,8 +983,7 @@ Typical setup with mavlink-router:
     print("\nHITL Bridge running. Press Ctrl+C to stop.\n")
 
     try:
-        while True:
-            time.sleep(5)
+        while not bridge.link_lost.wait(5):
             stats = bridge.get_stats()
             print(f"Stats: HIL_SENSOR={stats['hil_sensor_sent']}, "
                   f"HIL_GPS={stats['hil_gps_sent']}, "
@@ -934,7 +993,7 @@ Typical setup with mavlink-router:
         print("\nStopping...")
 
     bridge.stop()
-    return 0
+    return 1 if bridge.link_lost.is_set() else 0
 
 
 if __name__ == "__main__":

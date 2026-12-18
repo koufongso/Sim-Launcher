@@ -46,9 +46,6 @@ fi
 
 echo "=== $(stamp) starting Gazebo ($WORLD)"
 gz sim --verbose=1 -r -s "$GZ_DIR/worlds/$WORLD.sdf" &
-if [ "$GUI" = 1 ]; then
-    gz sim -g >/dev/null 2>&1 &
-fi
 
 echo "=== $(stamp) waiting for Gazebo"
 tries=0
@@ -75,6 +72,12 @@ until timeout 5 gz topic -e -n 1 -t "$IMU_TOPIC" >/dev/null 2>&1; do
     tries=$((tries + 1))
     [ "$tries" -ge 12 ] && fail "$MODEL's IMU does not publish ($IMU_TOPIC)"
 done
+
+# The window too: one started before the spawn could miss the vehicle (the
+# world shows, the vehicle doesn't); one started now gets it with the scene
+if [ "$GUI" = 1 ]; then
+    gz sim -g >/dev/null 2>&1 &
+fi
 sleep 3
 
 # Retry delay: doubles while the bridge keeps failing right away, back to

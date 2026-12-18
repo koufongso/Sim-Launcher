@@ -34,7 +34,8 @@ EXTRA_PARAMS: List[List[Tuple[str, float]]] = [
     [("COM_ARM_CHK_ESCS", 0)],
     # Unlimited rate on the USB link the bridge uses
     [("MAV_0_RATE", 0)],
-    [("COM_RC_IN_MODE", 1)],
+    # COM_RC_IN_MODE is left alone: 1 is "MAVLink only" and ignores a real RC;
+    # PX4's default (RC or MAVLink) works without one
     [("EKF2_MAG_TYPE", 1)],
     [("EKF2_HGT_REF", 0)],
 ]

@@ -29,6 +29,8 @@ VENV_PYTHON = STATE_DIR / "venv" / "bin" / "python"
 EXTERNAL_SCAN_INTERVAL_S = 2.0
 # Kinds of simulation processes, as shown in the status
 KINDS = ("build", "px4", "gazebo", "gazebo_gui", "bridge")
+# Most simulation output new_output() returns at once; the window keeps 500 lines anyway
+MAX_OUTPUT_BYTES = 64_000
 
 
 def process_kind(pid: int) -> Optional[str]:
@@ -197,11 +199,23 @@ class Sim:
                 f.seek(0, os.SEEK_END)
                 if f.tell() < self._log_offset:  # trimmed
                     self._log_offset = 0
-                f.seek(self._log_offset)
-                data = f.read()
+                size = f.tell()
+                # Something flooding the log (thousands of lines a second) is
+                # more than the window can show: skip to the newest output
+                # rather than freeze the GUI reading all of it
+                skipped = max(0, size - self._log_offset - MAX_OUTPUT_BYTES)
+                f.seek(self._log_offset + skipped)
+                data = f.read(MAX_OUTPUT_BYTES)
         except OSError:
             return []
+        lines = []
+        if skipped:
+            # Start at a line boundary
+            data = data[data.find(b"\n") + 1:]
+            skipped = size - self._log_offset - len(data)
+            lines.append(f"[... {skipped / 1e6:.1f} MB of output skipped, see {LOG_FILE}]")  # not a stage line
+            self._log_offset += skipped
         # Only consume complete lines
         end = data.rfind(b"\n") + 1
         self._log_offset += end
-        return data[:end].decode(errors="replace").splitlines()
+        return lines + data[:end].decode(errors="replace").splitlines()
